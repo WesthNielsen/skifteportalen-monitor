@@ -179,6 +179,12 @@ test("OpenAI summarizes bounded change excerpts without storing the response", a
     assert.equal(body.model, "gpt-6-luna");
     assert.equal(body.store, false);
     assert.equal(body.max_output_tokens, 500);
+    assert.match(body.instructions, /Discord-friendly headings and bullets/u);
+    assert.match(body.instructions, /not necessarily a new API or version/u);
+    assert.match(body.instructions, /not that its document was deleted/u);
+    assert.match(body.instructions, /bytes changed at the same URL/u);
+    assert.match(body.instructions, /Do not infer deprecation, compatibility/u);
+    assert.match(body.instructions, /not a full current inventory/u);
     assert.match(body.input, /truncated and incomplete/u);
     assert.equal(Array.from(body.input.split("\n\n")[1] as string).length, 30_000);
     return Response.json({
