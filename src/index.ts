@@ -1,12 +1,17 @@
 import { collectSnapshot, runMonitor, splitMessages } from "./monitor.ts";
-import { createNotifier, createStore, readConfig } from "./services.ts";
+import { createNotifier, createStore, createSummarizer, createWorkloadIdentityTokenProvider, readConfig } from "./services.ts";
 import type { Notify } from "./model.ts";
 
 let notify: Notify | undefined;
 try {
   const config = readConfig();
   notify = createNotifier(config.webhookUrl);
-  const result = await runMonitor(createStore(config), collectSnapshot, notify);
+  const apiKey = config.openaiApiKey;
+  const getToken = config.openaiWorkloadIdentity
+    ? createWorkloadIdentityTokenProvider(config.openaiWorkloadIdentity)
+    : apiKey ? async () => apiKey : undefined;
+  const summarize = getToken ? createSummarizer(getToken) : undefined;
+  const result = await runMonitor(createStore(config), collectSnapshot, notify, summarize);
   console.log(`Skifteportalen monitor: ${result}`);
 } catch (error) {
   const message = error instanceof Error ? error.message : "Unexpected monitor failure";

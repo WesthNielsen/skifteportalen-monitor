@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { createNotifier, createStore, readConfig } from "../src/services.ts";
+import { createNotifier, createStore, createSummarizer, createWorkloadIdentityTokenProvider, readConfig } from "../src/services.ts";
 import { request, retryDelay } from "../src/http.ts";
 import { SOURCE_URL } from "../src/model.ts";
 import { collectSnapshot, runMonitor } from "../src/monitor.ts";
@@ -15,6 +15,13 @@ const env = {
   MONITOR_BASE_SHA: "b".repeat(40),
 };
 const config = readConfig(env);
+const workload = {
+  identityProviderId: "provider-id",
+  serviceAccountId: "service-account-id",
+  audience: "https://api.openai.com/v1",
+  requestUrl: "https://pipelines.actions.githubusercontent.com/oidc?api-version=2.0",
+  requestToken: "github-request-token",
+};
 const stored: Snapshot = {
   version: 1,
   sourceUrl: SOURCE_URL,
@@ -105,6 +112,98 @@ test("validates required configuration and rejects wrong credential destinations
     /HTTPS Discord/u);
   assert.throws(() => readConfig({ ...env, GITHUB_REPOSITORY: "owner/repo/path" }), /Set DISCORD/u);
   assert.throws(() => readConfig({ ...env, MONITOR_BASE_SHA: "invalid" }), /Set DISCORD/u);
+  assert.equal(readConfig({ ...env, OPENAI_API_KEY: "  test-key  " }).openaiApiKey, "test-key");
+  assert.equal(readConfig({ ...env, OPENAI_API_KEY: " " }).openaiApiKey, undefined);
+  assert.deepEqual(readConfig({
+    ...env,
+    OPENAI_IDENTITY_PROVIDER_ID: workload.identityProviderId,
+    OPENAI_SERVICE_ACCOUNT_ID: workload.serviceAccountId,
+    ACTIONS_ID_TOKEN_REQUEST_URL: workload.requestUrl,
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: workload.requestToken,
+  }).openaiWorkloadIdentity, workload);
+});
+
+test("exchanges GitHub OIDC for an OpenAI token and uses it to summarize", async () => {
+  const calls: string[] = [];
+  const fetcher: Fetch = async (input, init) => {
+    const url = new URL(String(input));
+    calls.push(url.hostname);
+    assert.equal(init?.redirect, "error");
+    if (url.hostname === "pipelines.actions.githubusercontent.com") {
+      assert.equal(url.searchParams.get("audience"), workload.audience);
+      assert.equal(url.searchParams.get("api-version"), "2.0");
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer github-request-token");
+      return Response.json({ value: "github-oidc-token" });
+    }
+    if (url.hostname === "auth.openai.com") {
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+        subject_token: "github-oidc-token",
+        identity_provider_id: "provider-id",
+        service_account_id: "service-account-id",
+      });
+      return Response.json({ access_token: "openai-access-token", token_type: "Bearer" });
+    }
+    assert.equal(url.href, "https://api.openai.com/v1/responses");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer openai-access-token");
+    return Response.json({
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text: "Summary." }] }],
+    });
+  };
+  const summarize = createSummarizer(createWorkloadIdentityTokenProvider(workload, fetcher), fetcher);
+  assert.deepEqual(calls, []);
+  assert.equal(await summarize(["Change"]), "Summary.");
+  assert.deepEqual(calls, ["pipelines.actions.githubusercontent.com", "auth.openai.com", "api.openai.com"]);
+});
+
+test("workload identity rejects missing settings, untrusted destinations and invalid token responses", async () => {
+  const noFetch: Fetch = async () => { assert.fail("Must not send credentials"); };
+  await assert.rejects(createWorkloadIdentityTokenProvider({ ...workload, serviceAccountId: "" }, noFetch)(),
+    /requires provider/u);
+  await assert.rejects(createWorkloadIdentityTokenProvider({ ...workload, requestUrl: "https://example.com" }, noFetch)(),
+    /Invalid GitHub Actions OIDC request URL/u);
+  await assert.rejects(createWorkloadIdentityTokenProvider(workload, async () => Response.json({}))(),
+    /invalid token response/u);
+  await assert.rejects(createWorkloadIdentityTokenProvider(workload, async (input) =>
+    String(input).includes("actions.githubusercontent.com") ? Response.json({ value: "jwt" }) :
+      Response.json({ access_token: "" }))(), /invalid token response/u);
+});
+
+test("OpenAI summarizes bounded change excerpts without storing the response", async () => {
+  const summarize = createSummarizer(async () => "test-key", async (input, init) => {
+    assert.equal(String(input), "https://api.openai.com/v1/responses");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, "gpt-6-luna");
+    assert.equal(body.store, false);
+    assert.equal(body.max_output_tokens, 500);
+    assert.match(body.input, /truncated and incomplete/u);
+    assert.equal(Array.from(body.input.split("\n\n")[1] as string).length, 30_000);
+    return Response.json({
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text: "Summary." }] }],
+    });
+  });
+  assert.equal(await summarize(["😀".repeat(30_001)]),
+    "Summary input was truncated; some changes were omitted.\nSummary.");
+});
+
+test("OpenAI failures and incomplete or empty responses surface without leaking credentials", async () => {
+  await assert.rejects(createSummarizer(async () => "secret-key", async () =>
+    new Response("secret-key", { status: 401 }))(["Change"]), (error: Error) => {
+    assert.match(error.message, /OpenAI: HTTP 401/u);
+    assert.doesNotMatch(error.message, /secret-key/u);
+    return true;
+  });
+  for (const body of [
+    "invalid",
+    JSON.stringify({ status: "incomplete", output: [] }),
+    JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "refusal" }] }] }),
+  ]) {
+    await assert.rejects(createSummarizer(async () => "secret-key", async () => new Response(body))(["Change"]), /OpenAI/u);
+  }
 });
 
 test("GitHub state branch store loads, creates and updates the current snapshot", async () => {
@@ -289,6 +388,8 @@ test("full workflow persists on a GitHub state branch and alerts on same-URL spe
   const github = fakeGitHub();
   let spec = "openapi: 3.0.0\ninfo:\n  version: 1.0.0";
   const deliveries: string[] = [];
+  let summaryRequests = 0;
+  let tokenRequests = 0;
   const fetcher: Fetch = async (input, init) => {
     const url = String(input);
     if (url.startsWith("https://api.github.com/")) return github.fetcher(input, init);
@@ -296,6 +397,24 @@ test("full workflow persists on a GitHub state branch and alerts on same-URL spe
       const message: { content: string } = JSON.parse(String(init?.body));
       deliveries.push(message.content);
       return Response.json({ id: String(deliveries.length) });
+    }
+    if (url.startsWith("https://pipelines.actions.githubusercontent.com/")) {
+      tokenRequests++;
+      return Response.json({ value: "github-oidc-token" });
+    }
+    if (url === "https://auth.openai.com/oauth/token") {
+      tokenRequests++;
+      return Response.json({ access_token: "openai-access-token", token_type: "Bearer" });
+    }
+    if (url === "https://api.openai.com/v1/responses") {
+      summaryRequests++;
+      assert.equal(new Headers(init?.headers).get("authorization"), "Bearer openai-access-token");
+      const body: { input: string } = JSON.parse(String(init?.body));
+      assert.match(body.input, /Deprecated endpoint removed/u);
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: "An endpoint was removed." }] }],
+      });
     }
     if (url === SOURCE_URL) {
       return new Response(`<div id="articlecontent"><article>
@@ -306,14 +425,18 @@ test("full workflow persists on a GitHub state branch and alerts on same-URL spe
     return new Response(spec);
   };
   const run = () => runMonitor(createStore(config, fetcher),
-    () => collectSnapshot(fetcher), createNotifier(config.webhookUrl, fetcher));
+    () => collectSnapshot(fetcher), createNotifier(config.webhookUrl, fetcher),
+    createSummarizer(createWorkloadIdentityTokenProvider(workload, fetcher), fetcher));
   assert.equal(await run(), "initialized");
   assert.equal(await run(), "unchanged");
   spec += "\n  description: Deprecated endpoint removed";
   assert.equal(await run(), "changed");
   assert.equal(await run(), "unchanged");
-  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries.length, 3);
+  assert.equal(summaryRequests, 1);
+  assert.equal(tokenRequests, 2);
   assert.match(deliveries[1] ?? "", /Document content changed/u);
   assert.match(deliveries[1] ?? "", /\+   description: Deprecated endpoint removed/u);
+  assert.match(deliveries[2] ?? "", /AI-generated summary.*\nAn endpoint was removed/u);
   assert.ok(github.files().has(".monitor-state/snapshot.json"));
 });

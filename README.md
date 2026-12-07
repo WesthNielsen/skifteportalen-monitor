@@ -20,6 +20,10 @@ article, PDF text and YAML text diffs; they do not perform semantic OpenAPI
 compatibility analysis. YAML diffs preserve indentation and report textual
 changes, including formatting and comments.
 
+Optionally, an AI-generated summary follows the raw change messages. It is
+based only on the reported excerpts, can be inaccurate, and is not a
+compatibility assessment; verify it against the raw changes and source documents.
+
 PDF diffs compare extracted text, not the original files. Scanned pages, images,
 form fields, formatting and metadata may not be reflected. An alert says when
 text is unavailable or unchanged despite a byte-level change. Diffs show up to
@@ -67,6 +71,38 @@ Once the Actions workflow is verified, disable or delete the old Render cron
 service to avoid duplicate alerts. The workflow serializes its own scheduled
 and manual runs.
 
+### Optional OpenAI summaries
+
+Set up [OpenAI workload identity federation for GitHub Actions](https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions)
+to enable summaries without a long-lived API key:
+
+1. In OpenAI, create a project service account with permission to make model
+   requests. Create an OIDC workload identity provider with issuer
+   `https://token.actions.githubusercontent.com` and audience
+   `https://api.openai.com/v1`, using GitHub OIDC discovery.
+2. Create a mapping to that service account. Restrict its claims to this
+   repository, your default branch, and this workflow, for example:
+
+   | Claim | Example value (replace repository and branch) |
+   | --- | --- |
+   | `repository` | `owner/repo` |
+   | `ref` | `refs/heads/main` |
+   | `workflow_ref` | `owner/repo/.github/workflows/monitor.yml@refs/heads/main` |
+
+   Use exact values matching the actual workflow token; restrict permissions
+   to `api.model.request` where supported. Protect the trusted branch and workflow.
+3. In GitHub **Settings → Secrets and variables → Actions → Variables**, add
+   `OPENAI_IDENTITY_PROVIDER_ID` and `OPENAI_SERVICE_ACCOUNT_ID` with the IDs
+   from OpenAI. Optionally set `OPENAI_WIF_AUDIENCE` if you configured a
+   different audience; otherwise the above audience is used.
+4. The workflow requests short-lived GitHub and OpenAI tokens only when there
+   are changes to summarize. Both IDs are needed; a partial configuration
+   produces a summary failure warning on a changed run. Verify with a real
+   change and check the Actions logs and Discord message.
+
+The workflow no longer uses the `OPENAI_API_KEY` GitHub secret. If you had set
+one, revoke the old key and remove the secret after verifying federation.
+
 ### State storage and cost
 
 The current comparison baseline is stored on a dedicated `monitor-state` branch.
@@ -95,12 +131,21 @@ Delete the `monitor-state` branch only if you intentionally want to reset the
 baseline.
 
 The hosted workflow uses GitHub's automatically provided `GITHUB_TOKEN` with
-`contents: write`; no personal access token, external database, Actions
-variable, or artifact retention is needed.
+`contents: write`; no personal access token, external database, or artifact
+retention is needed. Optional summaries require the Actions variables above.
 
 Standard GitHub-hosted runners are free for public repositories. Check GitHub's
 [Actions billing documentation](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 for current terms.
+
+If summaries are configured, changed runs send the reported change
+excerpts (including public document text and links) to OpenAI's Responses API
+using `gpt-6-luna`; initialization and unchanged runs make no OpenAI request.
+The input is capped at 30,000 Unicode characters and output at 500 tokens; the
+summary explicitly flags truncated input. OpenAI usage is billed separately;
+see [OpenAI pricing](https://openai.com/api/pricing/). The request disables
+Responses API storage (`store: false`); consult OpenAI's data policies for
+other retention terms.
 
 ### Failure behavior
 
@@ -116,9 +161,13 @@ for current terms.
   otherwise unreadable PDFs fail the check rather than silently losing a diff.
 - YAML files must be valid UTF-8. Missing or corrupt stored text fails the check;
   concurrent state branch updates also fail rather than overwrite a baseline.
-- All change messages must reach Discord before the baseline advances. Discord
+- All raw change messages must reach Discord before the baseline advances. Discord
   rate limits are retried; ambiguous network/server errors are not immediately
   retried because the message may already have arrived.
+- An OpenAI or summary delivery failure is logged and a Discord warning is
+  attempted. The baseline still advances after raw changes are delivered, even
+  if the warning also fails; the missed summary is not retried. OpenAI requests
+  are not retried automatically.
 - Delivery is **at least once**, not exactly once. Partial delivery, interruption
   or a failed baseline update after delivery can cause duplicate alerts next run.
 - Failures exit nonzero and appear in the GitHub Actions run logs; the job also
@@ -174,7 +223,8 @@ compatibility.
 To run the actual monitor locally, copy [.env.example](./.env.example) to `.env`,
 set the Discord webhook and repository name, and provide a fine-grained GitHub
 token scoped to that repository with **Contents: read and write** permission as
-`MONITOR_GITHUB_TOKEN`. Set `MONITOR_BASE_SHA` to a commit SHA from
+`MONITOR_GITHUB_TOKEN`. Optionally set `OPENAI_API_KEY` to enable summaries.
+Set `MONITOR_BASE_SHA` to a commit SHA from
 `git rev-parse HEAD`, then build and run:
 
 ```sh
@@ -183,4 +233,4 @@ bun run start
 
 Bun automatically loads the local `.env` file. Tests run with Bun's test runner
 using its `node:test` compatibility, fake HTTP responses, and an in-memory store;
-they never send real Discord messages or require GitHub credentials.
+they never send real Discord or OpenAI messages or require credentials.

@@ -5,7 +5,7 @@ import { extractText, getDocumentProxy } from "unpdf";
 import { request } from "./http.ts";
 import type { Fetch } from "./http.ts";
 import { SOURCE_URL } from "./model.ts";
-import type { Notify, Resource, Snapshot, StateStore } from "./model.ts";
+import type { Notify, Resource, Snapshot, StateStore, Summarize } from "./model.ts";
 
 const normalize = (text: string): string => text.replace(/\s+/gu, " ").trim();
 const hash = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
@@ -217,6 +217,7 @@ export async function runMonitor(
   store: StateStore,
   collect: () => Promise<Snapshot>,
   notify: Notify,
+  summarize?: Summarize,
 ): Promise<"initialized" | "changed" | "unchanged"> {
   const previous = await store.load();
   const current = await collect();
@@ -245,7 +246,22 @@ export async function runMonitor(
     `<${SOURCE_URL}>`,
     ...changes,
   ].join("\n\n")));
-  // Only advance after every notification succeeds, so failures are retried next run.
+  if (summarize) {
+    try {
+      const summary = await summarize(changes);
+      await notify(splitMessages(`AI-generated summary (verify against the raw changes):\n${summary}`));
+    } catch (error) {
+      console.error("AI summary failed:", error instanceof Error ? error.message : "Unknown error");
+      try {
+        await notify(splitMessages("AI summary failed or could not be delivered. Raw changes were delivered; " +
+          "the summary will not be retried. Check the monitor logs."));
+      } catch (alertError) {
+        console.error("Could not deliver the AI summary failure alert:",
+          alertError instanceof Error ? alertError.message : "Unknown error");
+      }
+    }
+  }
+  // Raw change delivery must succeed before the baseline advances.
   await store.save({ ...current, lastChangedAt: current.checkedAt });
   return "changed";
 }

@@ -40,3 +40,4 @@ export interface StateStore {
 }
 
 export type Notify = (messages: string[]) => Promise<void>;
+export type Summarize = (changes: string[]) => Promise<string>;

@@ -288,6 +288,52 @@ test("changes persist only after successful delivery and notification failures k
   assert.deepEqual(store.saved, [{ ...changed, lastChangedAt: changed.checkedAt }]);
 });
 
+test("sends a summary after all raw changes and before saving the baseline", async () => {
+  const store = memoryStore(snapshot());
+  const changed = snapshot({ pageText: "New deprecation" });
+  const events: string[] = [];
+  assert.equal(await runMonitor(store, async () => changed, async (messages) => {
+    assert.equal(store.saved.length, 0);
+    events.push(messages.join("\n"));
+  }, async (changes) => {
+    assert.equal(events.length, 1);
+    assert.match(changes.join("\n"), /\+ New deprecation/u);
+    events.push("summarized");
+    return "A deprecation was announced.";
+  }), "changed");
+  assert.match(events[0] ?? "", /Skifteportalen update detected/u);
+  assert.equal(events[1], "summarized");
+  assert.match(events[2] ?? "", /AI-generated summary.*\nA deprecation/u);
+  assert.equal(store.saved.length, 1);
+});
+
+test("summary failures alert and advance the baseline; initialization and unchanged checks do not summarize", async () => {
+  const summarize = async () => { throw new Error("OpenAI unavailable"); };
+  const current = snapshot();
+  await runMonitor(memoryStore(null), async () => current, async () => {}, summarize);
+  await runMonitor(memoryStore(current), async () => current, async () => {}, summarize);
+  const store = memoryStore(current);
+  const changed = snapshot({ pageText: "Changed" });
+  const messages: string[] = [];
+  assert.equal(await runMonitor(store, async () => changed, async (parts) => {
+    messages.push(...parts);
+  }, summarize), "changed");
+  assert.match(messages[0] ?? "", /Skifteportalen update detected/u);
+  assert.match(messages[1] ?? "", /AI summary failed.*will not be retried/u);
+  assert.deepEqual(store.saved, [{ ...changed, lastChangedAt: changed.checkedAt }]);
+});
+
+test("summary and warning delivery failures do not prevent baseline advancement", async () => {
+  const store = memoryStore(snapshot());
+  const changed = snapshot({ pageText: "Changed" });
+  let notifications = 0;
+  assert.equal(await runMonitor(store, async () => changed, async () => {
+    if (++notifications >= 2) throw new Error("Discord unavailable");
+  }, async () => "Summary"), "changed");
+  assert.equal(notifications, 3);
+  assert.deepEqual(store.saved, [{ ...changed, lastChangedAt: changed.checkedAt }]);
+});
+
 test("unchanged checks advance checkedAt and preserve the last content change date", async () => {
   const previous = snapshot({ lastChangedAt: "2026-11-08T07:07:00.000Z" });
   const current = snapshot({ checkedAt: "2026-11-10T07:07:00.000Z" });
