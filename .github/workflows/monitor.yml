@@ -2,7 +2,12 @@ name: Skifteportalen monitor
 
 on:
   schedule:
+    # 08:07 and 15:07 Copenhagen time (UTC+1 in winter, UTC+2 in summer). Both
+    # possible UTC hours are scheduled per slot; the monitor skips the cron that
+    # does not match the current offset (see src/schedule.ts and MONITOR_SCHEDULE).
+    - cron: "7 6 * * *"
     - cron: "7 7 * * *"
+    - cron: "7 13 * * *"
     - cron: "7 14 * * *"
   workflow_dispatch:
 
@@ -36,6 +41,7 @@ jobs:
       - name: Run monitor
         run: bun run start
         env:
+          MONITOR_SCHEDULE: ${{ github.event.schedule }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
           OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}

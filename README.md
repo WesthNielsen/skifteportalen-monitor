@@ -38,11 +38,14 @@ comparisons.
 ## Run on GitHub Actions
 
 The workflow in [monitor.yml](./.github/workflows/monitor.yml) runs daily at
-**07:07 UTC** (08:07 CET in winter, 09:07 CEST in summer) and **15:07 UTC**
-(16:07 CET in winter, 17:07 CEST in summer). It can also be started manually
-from the repository's **Actions** tab. GitHub scheduled workflows use UTC and
-may be delayed during busy periods, so this is not an exact-time alerting
-service.
+**08:07 and 15:07 Copenhagen time**, in winter (CET) and summer (CEST) alike.
+GitHub Actions cron only supports UTC, so the workflow schedules both possible
+UTC hours for each slot and the monitor skips the run whose cron does not match
+the current Copenhagen offset, logging
+`Skipping the duplicate Copenhagen daylight-saving schedule`. The workflow can
+also be started manually from the repository's **Actions** tab; manual runs are
+never skipped. GitHub scheduled workflows may be delayed during busy periods,
+so this is not an exact-time alerting service.
 
 1. Push this project to a GitHub repository. A public repository is eligible for
    free standard GitHub-hosted runner usage.

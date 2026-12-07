@@ -228,7 +228,7 @@ export async function runMonitor(
     );
     await notify(splitMessages([
       "Skifteportalen monitor initialized.",
-      `Watching the article and ${current.resources.length} linked documents. Daily at 07:07 UTC.`,
+      `Watching the article and ${current.resources.length} linked documents. Daily at 08:07 and 15:07 Copenhagen time.`,
       `<${SOURCE_URL}>`,
       ...warnings,
     ].join("\n\n")));
